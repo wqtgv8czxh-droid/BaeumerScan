@@ -195,7 +195,7 @@
   }
 
   /* ===== HIDDEN FILE INPUTS ===== */
-  #camera-input, #file-input { display: none; }
+  input[type="file"] { display: none; } /* werden nur per .click() geöffnet */
 
   /* ===== OCR PROGRESS ===== */
   .ocr-overlay {
@@ -1396,8 +1396,12 @@
   .v-actions { padding: 16px 16px 24px; }
 
   .form-hint { font-size: 11px; color: var(--muted); line-height: 1.5; }
-  .form-two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .form-two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
   .form-two .form-group { min-width: 0; }
+  /* iOS gibt Datumsfeldern eine feste Mindestbreite → sie ragen sonst ins Nachbarfeld */
+  .form-two .form-input { min-width: 0; min-height: 46px; }
+  .form-two input[type="date"] { -webkit-appearance: none; appearance: none; display: block; }
+  .form-two input[type="date"]::-webkit-date-and-time-value { text-align: left; }
   .v-preview {
     background: rgba(90,138,94,0.08);
     border: 1px solid rgba(90,138,94,0.25);
@@ -1452,6 +1456,36 @@
     padding: 0 20px 4px;
     margin-top: -2px;
   }
+
+  /* Seiten-Leiste im Bearbeiten-Modus: gleiche Kacheln wie beim Scannen,
+     aber ohne Extra-Padding (edit-form-wrap bringt die 20px schon mit) */
+  .edit-pages-row {
+    display: flex;
+    gap: 8px;
+    padding: 0 0 2px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .edit-pages-row::-webkit-scrollbar { display: none; }
+  .edit-pages-hint { font-size: 11px; color: var(--muted); }
+
+  /* Wartung: Foto/Datei direkt anhängen */
+  .sf-attach { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; margin-top: 8px; }
+  .sf-attach-btn {
+    min-height: 48px;
+    border-radius: 10px;
+    border: 1.5px dashed var(--muted);
+    background: var(--surface);
+    color: var(--text);
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 12px;
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+    cursor: pointer;
+  }
+  .sf-attach-btn:active { border-color: var(--accent); color: var(--accent); }
+  .sf-attach-btn svg { width: 18px; height: 18px; stroke-width: 1.8; }
+  #sf-pages .edit-pages-row { margin-top: 8px; }
+  .page-thumb .page-num.is-new { background: var(--green); color: #fff; }
 </style>
 </head>
 <body>
@@ -1839,6 +1873,9 @@
 <input type="file" id="file-input" accept="image/*,application/pdf">
 <input type="file" id="add-page-camera-input" accept="image/*" capture="environment">
 <input type="file" id="add-page-file-input" accept="image/*,application/pdf">
+<input type="file" id="edit-page-input" accept="image/*,application/pdf">
+<input type="file" id="sf-camera-input" accept="image/*" capture="environment">
+<input type="file" id="sf-file-input" accept="image/*,application/pdf">
 
 <!-- SUPABASE -->
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
@@ -2174,6 +2211,33 @@ function renderFilterBar() {
 let currentEditDocId = null;
 let editSelectedTags = [];
 let editSelectedType = '';
+// Seiten im Bearbeiten-Modus: { url, path } = schon gespeichert, { dataUrl } = neu, noch nicht hochgeladen
+let editPages = [];
+let editRemovedPaths = [];
+
+// Alle Seiten-URLs eines Dokuments (ältere Dokumente haben nur image_url)
+function docPageUrls(doc) {
+  if (!doc) return [];
+  if (Array.isArray(doc.image_urls) && doc.image_urls.length) return [...doc.image_urls];
+  return doc.image_url ? [doc.image_url] : [];
+}
+
+// Eine Seite (JPEG-DataURL) in den privaten Bucket laden, gibt eine 10-Jahres-Signed-URL zurück
+async function uploadPageImage(dataUrl, fileName) {
+  const blob = dataUrlToBlob(dataUrl);
+  const { error: upErr } = await sb.storage.from('documents').upload(fileName, blob, { contentType: 'image/jpeg' });
+  if (upErr) throw upErr;
+  const { data: signed, error: signErr } = await sb.storage.from('documents').createSignedUrl(fileName, 60 * 60 * 24 * 365 * 10);
+  if (signErr) throw signErr;
+  if (!signed?.signedUrl) throw new Error('Signed URL fehlgeschlagen');
+  return signed.signedUrl;
+}
+
+// Dateipfad im Storage-Bucket aus einer Signed URL zurückgewinnen (zum Löschen)
+function storagePathFromUrl(url) {
+  const m = /\/object\/(?:sign|public)\/documents\/([^?]+)/.exec(url || '');
+  return m ? decodeURIComponent(m[1]) : null;
+}
 
 function showDetail(id) {
   const doc = documents.find(d => d.id === id);
@@ -2247,6 +2311,11 @@ function showDetail(id) {
       </div>
       <div class="edit-form-wrap">
         <div class="form-group">
+          <label class="form-label">Seiten</label>
+          <div class="edit-pages-row" id="edit-pages-row"></div>
+          <div class="edit-pages-hint">Tippe auf eine Seite zum Ansehen oder Zuschneiden</div>
+        </div>
+        <div class="form-group">
           <label class="form-label">Titel</label>
           <input class="form-input" id="edit-title" type="text" value="${esc(doc.title)}">
         </div>
@@ -2294,10 +2363,86 @@ function startEditDoc(id) {
   if (!doc) return;
   editSelectedType = doc.type || 'Allgemein';
   editSelectedTags = [...(doc.tags || [])];
+  editPages = docPageUrls(doc).map(u => ({ url: u, path: storagePathFromUrl(u) }));
+  editRemovedPaths = [];
   document.getElementById('detail-view-mode').style.display = 'none';
   document.getElementById('detail-edit-mode').style.display = 'block';
   renderEditTypePills();
   renderEditTagChips();
+  renderEditPagesRow();
+}
+
+function renderEditPagesRow() {
+  const row = document.getElementById('edit-pages-row');
+  if (!row) return;
+  const thumbs = editPages.map((p, i) => `
+    <div class="page-thumb" onclick="openEditPageViewer(${i})">
+      <img src="${p.dataUrl || p.url}" alt="Seite ${i + 1}">
+      <span class="page-num">${i + 1}</span>
+      <button class="page-remove" onclick="event.stopPropagation(); removeEditPage(${i})" aria-label="Seite entfernen">×</button>
+    </div>
+  `).join('');
+  row.innerHTML = thumbs + `
+    <button class="page-add" onclick="triggerEditPageAdd()">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      Seite<br>hinzufügen
+    </button>
+  `;
+}
+
+function triggerEditPageAdd() {
+  const input = document.getElementById('edit-page-input');
+  input.value = '';
+  input.click();
+}
+
+function removeEditPage(idx) {
+  const p = editPages[idx];
+  if (!p) return;
+  if (editPages.length === 1) { showToast('Mindestens eine Seite muss bleiben'); return; }
+  if (p.url && !confirm('Seite entfernen? Das Bild wird beim Speichern endgültig gelöscht.')) return;
+  if (p.path) editRemovedPaths.push(p.path);
+  editPages.splice(idx, 1);
+  renderEditPagesRow();
+}
+
+function openEditPageViewer(idx) {
+  const p = editPages[idx];
+  if (!p) return;
+  openLightbox(p.dataUrl || p.url, {
+    editable: true,
+    onEdit: () => recropEditPage(idx),
+  });
+}
+
+async function recropEditPage(idx) {
+  const p = editPages[idx];
+  if (!p) return;
+  let dataUrl = p.dataUrl;
+  if (!dataUrl) {
+    try {
+      showToast('Bild wird geladen…');
+      const res = await fetch(p.url);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const blob = await res.blob();
+      dataUrl = await new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(fr.result);
+        fr.onerror = reject;
+        fr.readAsDataURL(blob);
+      });
+    } catch (e) {
+      console.error('Re-Crop Load Fehler:', e);
+      showToast('Bild konnte nicht geladen werden');
+      return;
+    }
+  }
+  initCrop(dataUrl, (croppedDataUrl) => {
+    // alte Datei wird beim Speichern durch die zugeschnittene ersetzt
+    if (editPages[idx].path) editRemovedPaths.push(editPages[idx].path);
+    editPages[idx] = { dataUrl: croppedDataUrl };
+    renderEditPagesRow();
+  });
 }
 
 function renderEditTypePills() {
@@ -2342,28 +2487,53 @@ function addEditTag() {
 }
 
 function cancelEditDoc() {
+  editPages = [];
+  editRemovedPaths = [];
   document.getElementById('detail-edit-mode').style.display = 'none';
   document.getElementById('detail-view-mode').style.display = 'block';
 }
 
 async function saveEditDoc() {
   const btn = document.getElementById('edit-save-btn');
+  const title = document.getElementById('edit-title').value.trim();
+  if (!title) { showToast('Bitte Titel eingeben'); return; }
   btn.disabled = true;
   btn.textContent = 'Speichern...';
   try {
+    // Neue Seiten hochladen, bereits gespeicherte behalten ihre URL
+    const urls = [];
+    const ts = Date.now();
+    for (let i = 0; i < editPages.length; i++) {
+      const p = editPages[i];
+      if (p.url) { urls.push(p.url); continue; }
+      btn.textContent = `Seite ${i + 1}/${editPages.length}...`;
+      urls.push(await uploadPageImage(p.dataUrl, `${currentWorkspaceId}/${ts}-e${i + 1}.jpg`));
+    }
+    btn.textContent = 'Speichern...';
+
     const update = {
-      title: document.getElementById('edit-title').value.trim(),
+      title: title,
       type: editSelectedType,
       tags: editSelectedTags,
       amount: parseFloat(document.getElementById('edit-amount').value) || null,
       currency: document.getElementById('edit-currency').value,
       document_date: document.getElementById('edit-date').value || null,
+      image_url: urls[0] || null,
+      image_urls: urls.length > 0 ? urls : null,
       updated_at: new Date().toISOString()
     };
-    if (!update.title) { showToast('Bitte Titel eingeben'); return; }
     const { error } = await sb.from('documents').update(update).eq('id', currentEditDocId);
     if (error) throw error;
+
+    // Erst nach erfolgreichem Speichern: entfernte/ersetzte Bilder endgültig löschen
+    if (editRemovedPaths.length) {
+      const { error: rmErr } = await sb.storage.from('documents').remove(editRemovedPaths);
+      if (rmErr) console.error('Alte Bilder konnten nicht gelöscht werden:', rmErr);
+      editRemovedPaths = [];
+    }
+
     showToast('Änderungen gespeichert ✓');
+    editPages = [];
     closeSheet('detail-sheet');
     await loadDocuments();
   } catch(e) {
@@ -2585,6 +2755,12 @@ document.getElementById('camera-input').addEventListener('change', e => handleFi
 document.getElementById('file-input').addEventListener('change', e => handleFile(e.target.files[0]));
 document.getElementById('add-page-camera-input').addEventListener('change', e => handleFile(e.target.files[0], { addPage: true }));
 document.getElementById('add-page-file-input').addEventListener('change', e => handleFile(e.target.files[0], { addPage: true }));
+document.getElementById('edit-page-input').addEventListener('change', e => handleFile(e.target.files[0], {
+  onPages: pages => { pages.forEach(dataUrl => editPages.push({ dataUrl })); renderEditPagesRow(); }
+}));
+const addServicePages = pages => { pages.forEach(dataUrl => sfNewPages.push({ dataUrl })); renderServicePages(); };
+document.getElementById('sf-camera-input').addEventListener('change', e => handleFile(e.target.files[0], { onPages: addServicePages }));
+document.getElementById('sf-file-input').addEventListener('change', e => handleFile(e.target.files[0], { onPages: addServicePages }));
 
 async function pdfToImages(file) {
   pdfjsLib.GlobalWorkerOptions.workerSrc =
@@ -2629,7 +2805,9 @@ function resetScanForm() {
 async function handleFile(file, opts = {}) {
   if (!file) return;
   const addPage = !!opts.addPage;
-  if (!addPage) resetScanForm();
+  // onPages: Seiten gehen an ein offenes Formular (Dokument bearbeiten, Wartung) statt in den Scan
+  const onPages = typeof opts.onPages === 'function' ? opts.onPages : null;
+  if (!addPage && !onPages) resetScanForm();
 
   if (file.type === 'application/pdf') {
     try {
@@ -2637,8 +2815,10 @@ async function handleFile(file, opts = {}) {
       const label = document.getElementById('ocr-label');
       label.textContent = 'PDF wird gerendert...';
       overlay.classList.add('visible');
+      if (onPages) showToast('PDF wird geladen…'); // Overlay liegt hinter offenen Sheets
       const pages = await pdfToImages(file);
       overlay.classList.remove('visible');
+      if (onPages) { onPages(pages); return; }
       pages.forEach(dataUrl => currentPages.push({ dataUrl }));
       renderPagesRow();
       if (!addPage) openSheet('scan-sheet');
@@ -2655,6 +2835,7 @@ async function handleFile(file, opts = {}) {
   reader.onload = async e => {
     const originalDataUrl = e.target.result;
     initCrop(originalDataUrl, async (croppedDataUrl) => {
+      if (onPages) { onPages([croppedDataUrl]); return; }
       currentPages.push({ dataUrl: croppedDataUrl });
       renderPagesRow();
       if (!addPage) openSheet('scan-sheet');
@@ -3836,6 +4017,7 @@ function renderVehicleDetail() {
 let vfEditingId = null;          // Fahrzeug / Wartung / Intervall, je nach offenem Formular
 let sfWorkOptions = [];
 let sfSelectedWork = [];
+let sfNewPages = [];              // Wartung: neu angehängte Seiten { dataUrl }, noch nicht hochgeladen
 let ifTypeOptions = [];
 let ifSelectedType = '';
 
@@ -4005,6 +4187,7 @@ function openServiceForm(id) {
   const s = id ? vehicleServices.find(x => x.id === id) : null;
   vfEditingId = s ? s.id : null;
   sfSelectedWork = s ? [...(s.work_items || [])] : [];
+  sfNewPages = [];
 
   const docs = vehicleDocuments(v);
   const linked = s?.document_id ? documents.find(d => d.id === s.document_id) : null;
@@ -4024,7 +4207,7 @@ function openServiceForm(id) {
           <option value="">Kein Beleg</option>
           ${docOptions}
         </select>
-        ${docs.length ? '' : `<div class="form-hint">Hier erscheinen Dokumente mit dem Tag „${esc(v.name)}“.</div>`}
+        <div id="sf-pages"></div>
       </div>
       <div class="form-group">
         <label class="form-label">Was wurde gemacht?</label>
@@ -4063,7 +4246,76 @@ function openServiceForm(id) {
       ${s ? `<button class="v-delete-btn" onclick="deleteService()">Eintrag löschen</button>` : ''}
     </div>`;
   renderServiceWorkChips();
+  renderServicePages();
   openSheet('vehicle-form-sheet');
+}
+
+// Beleg-Bereich: Seiten des gewählten Belegs + neu angehängte Fotos/Dateien
+function renderServicePages() {
+  const box = document.getElementById('sf-pages');
+  if (!box) return;
+  const v = vehicles.find(x => x.id === currentVehicleId);
+  const doc = documents.find(d => d.id === document.getElementById('sf-doc').value);
+  const existing = doc ? docPageUrls(doc) : [];
+
+  if (!existing.length && !sfNewPages.length) {
+    box.innerHTML = `
+      <div class="sf-attach">
+        <button type="button" class="sf-attach-btn" onclick="triggerServiceAttach('sf-camera-input')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
+          Foto
+        </button>
+        <button type="button" class="sf-attach-btn" onclick="triggerServiceAttach('sf-file-input')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="M14 3H6v18h12V7z"/><path d="M14 3v4h4"/></svg>
+          Datei / PDF
+        </button>
+      </div>
+      <div class="form-hint" style="margin-top:6px">${doc
+        ? 'Neue Seiten werden beim Speichern an diesen Beleg angehängt.'
+        : `Wird als Dokument mit Tag „${esc(v.name)}“ gespeichert und erscheint auch in der Dokumentenliste.`}</div>`;
+    return;
+  }
+
+  const oldThumbs = existing.map((url, i) => `
+    <div class="page-thumb" onclick="openServicePage(${i}, false)">
+      <img src="${esc(url)}" alt="Seite ${i + 1}">
+      <span class="page-num">${i + 1}</span>
+    </div>`).join('');
+  const newThumbs = sfNewPages.map((p, i) => `
+    <div class="page-thumb" onclick="openServicePage(${i}, true)">
+      <img src="${p.dataUrl}" alt="Neue Seite ${i + 1}">
+      <span class="page-num is-new">${existing.length + i + 1} · neu</span>
+      <button type="button" class="page-remove" onclick="event.stopPropagation(); removeServicePage(${i})" aria-label="Seite entfernen">×</button>
+    </div>`).join('');
+  box.innerHTML = `
+    <div class="edit-pages-row">
+      ${oldThumbs}${newThumbs}
+      <button type="button" class="page-add" onclick="triggerServiceAttach('sf-file-input')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        Foto /<br>Datei
+      </button>
+    </div>
+    ${sfNewPages.length ? `<div class="form-hint" style="margin-top:6px">${doc
+      ? 'Neue Seiten werden beim Speichern an diesen Beleg angehängt.'
+      : `Wird beim Speichern als Dokument mit Tag „${esc(v.name)}“ angelegt.`}</div>` : ''}`;
+}
+
+function triggerServiceAttach(inputId) {
+  const input = document.getElementById(inputId);
+  input.value = '';
+  input.click();
+}
+
+function openServicePage(idx, isNew) {
+  if (isNew) { const p = sfNewPages[idx]; if (p) openLightbox(p.dataUrl); return; }
+  const doc = documents.find(d => d.id === document.getElementById('sf-doc').value);
+  const url = doc ? docPageUrls(doc)[idx] : null;
+  if (url) openLightbox(url);
+}
+
+function removeServicePage(idx) {
+  sfNewPages.splice(idx, 1);
+  renderServicePages();
 }
 
 function renderServiceWorkChips() {
@@ -4101,6 +4353,7 @@ function addServiceWork() {
 
 // Beleg gewählt: Datum und Betrag daraus übernehmen
 function serviceDocChanged() {
+  renderServicePages();
   const doc = documents.find(d => d.id === document.getElementById('sf-doc').value);
   if (!doc) return;
   if (doc.document_date) document.getElementById('sf-date').value = doc.document_date;
@@ -4130,6 +4383,49 @@ async function saveService() {
   };
 
   await withSaveButton('sf-save', async () => {
+    // Neu angehängte Fotos/Dateien: an den gewählten Beleg hängen oder neuen Beleg anlegen
+    if (sfNewPages.length) {
+      const btn = document.getElementById('sf-save');
+      const ts = Date.now();
+      const newUrls = [];
+      for (let i = 0; i < sfNewPages.length; i++) {
+        btn.textContent = `Seite ${i + 1}/${sfNewPages.length}...`;
+        newUrls.push(await uploadPageImage(sfNewPages[i].dataUrl, `${currentWorkspaceId}/${ts}-w${i + 1}.jpg`));
+      }
+      btn.textContent = 'Wird gespeichert...';
+      const linked = entry.document_id ? documents.find(d => d.id === entry.document_id) : null;
+      if (linked) {
+        const urls = [...docPageUrls(linked), ...newUrls];
+        const { error: docErr } = await sb.from('documents')
+          .update({ image_url: urls[0], image_urls: urls, updated_at: new Date().toISOString() })
+          .eq('id', linked.id);
+        if (docErr) throw docErr;
+      } else {
+        const { data: created, error: docErr } = await sb.from('documents').insert({
+          workspace_id: currentWorkspaceId,
+          title: `${sfSelectedWork.join(', ')} · ${v.name}`,
+          type: 'Rechnung',
+          tags: [v.name],
+          amount: cost,
+          currency: 'EUR',
+          document_date: date,
+          image_url: newUrls[0],
+          image_urls: newUrls,
+          added_by: currentUser.id,
+          added_by_name: currentUserName,
+          ai_analyzed: false
+        }).select('id').single();
+        if (docErr) throw docErr;
+        entry.document_id = created.id;
+        // Im Formular als gewählten Beleg eintragen, falls das Speichern unten fehlschlägt und erneut versucht wird
+        const sel = document.getElementById('sf-doc');
+        sel.add(new Option(`${sfSelectedWork.join(', ')} · ${v.name}`, created.id));
+        sel.value = created.id;
+      }
+      sfNewPages = [];
+      await loadDocuments();
+    }
+
     const { error } = vfEditingId
       ? await sb.from('vehicle_services').update(entry).eq('id', vfEditingId)
       : await sb.from('vehicle_services').insert({ ...entry, vehicle_id: v.id, added_by_name: currentUserName });
